@@ -55,3 +55,4 @@ test-results/
 # Temporary files
 *.tmp
 *.temp
+.terraform/
