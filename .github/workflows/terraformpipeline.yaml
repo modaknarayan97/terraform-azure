@@ -1,0 +1,388 @@
+name: Terraform CI/CD Pipeline
+
+on:
+  push:
+    branches:
+      - main
+      - develop
+    paths:
+      - '.github/workflows/terraformpipeline.yaml'
+      - 'environments/**'
+      - 'modules/**'
+      - '*.tf'
+  pull_request:
+    branches:
+      - main
+      - develop
+    paths:
+      - 'environments/**'
+      - 'modules/**'
+      - '*.tf'
+
+env:
+  TF_VERSION: 1.0.0
+  TFLINT_VERSION: v0.50.0
+  TFSEC_VERSION: v1.28.1
+
+jobs:
+  terraform-validate:
+    name: Terraform Validate
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v2
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: Terraform Format Check
+        run: terraform fmt -check -recursive
+
+      - name: Terraform Validate
+        run: terraform validate
+
+  tflint:
+    name: TFLint Check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Setup TFLint
+        uses: terraform-linters/setup-tflint@v3
+        with:
+          tflint_version: ${{ env.TFLINT_VERSION }}
+
+      - name: Initialize TFLint
+        run: tflint --init
+
+      - name: Run TFLint
+        run: tflint --format compact --recursive .
+
+  tfsec:
+    name: TFSec Security Scan
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Run TFSec
+        uses: aquasecurity/tfsec-action@v1.0.3
+        with:
+          working_directory: '.'
+          version: ${{ env.TFSEC_VERSION }}
+          args: '--format json -o tfsec-results.json'
+
+      - name: Upload TFSec Results
+        uses: actions/upload-artifact@v3
+        if: always()
+        with:
+          name: tfsec-results
+          path: tfsec-results.json
+
+  trivy:
+    name: Trivy Security Scan
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Run Trivy Vulnerability Scanner
+        uses: aquasecurity/trivy-action@master
+        with:
+          scan-type: 'fs'
+          scan-ref: '.'
+          format: 'sarif'
+          output: 'trivy-results.sarif'
+
+      - name: Upload Trivy Results
+        uses: actions/upload-artifact@v3
+        if: always()
+        with:
+          name: trivy-results
+          path: trivy-results.sarif
+
+  checkov:
+    name: Checkov Policy Check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Run Checkov
+        uses: bridgecrewio/checkov-action@master
+        with:
+          directory: .
+          framework: terraform
+          output_format: json
+          output_file_path: checkov-results.json
+
+      - name: Upload Checkov Results
+        uses: actions/upload-artifact@v3
+        if: always()
+        with:
+          name: checkov-results
+          path: checkov-results.json
+
+  cost-estimate:
+    name: Terraform Cost Estimation
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v2
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: Terraform Init
+        run: terraform init -backend=false
+
+      - name: Estimate Costs with Infracost
+        uses: infracost/actions/setup@v2
+        with:
+          api-key: ${{ secrets.INFRACOST_API_KEY }}
+
+      - name: Generate Cost Report
+        run: |
+          infracost breakdown --path . --format json --out-file infracost.json
+          infracost breakdown --path . --format table
+
+      - name: Upload Cost Report
+        uses: actions/upload-artifact@v3
+        if: always()
+        with:
+          name: cost-report
+          path: infracost.json
+
+  terratest:
+    name: Terratest Execution
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        environment: [dev, test]
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v4
+        with:
+          go-version: '1.21'
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v2
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: Run Terratest
+        run: |
+          cd tests
+          go mod download
+          go test -v -timeout 30m ./...
+        env:
+          TF_VAR_file: "environments/${{ matrix.environment }}/terraform.tfvars"
+
+      - name: Upload Terratest Results
+        uses: actions/upload-artifact@v3
+        if: always()
+        with:
+          name: terratest-results-${{ matrix.environment }}
+          path: tests/
+
+  terraform-plan:
+    name: Terraform Plan - ${{ matrix.environment }}
+    needs: [terraform-validate, tflint, tfsec, trivy, checkov]
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        environment: [dev, test]
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v2
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: Configure Azure Credentials
+        uses: azure/login@v1
+        with:
+          creds: ${{ secrets.AZURE_CREDENTIALS }}
+
+      - name: Terraform Init
+        run: terraform init -upgrade
+
+      - name: Terraform Plan
+        run: terraform plan -var-file="environments/${{ matrix.environment }}/terraform.tfvars" -out="tfplan-${{ matrix.environment }}"
+
+      - name: Save Plan
+        run: terraform show -json "tfplan-${{ matrix.environment }}" > tfplan-${{ matrix.environment }}.json
+
+      - name: Upload Plan Artifact
+        uses: actions/upload-artifact@v3
+        with:
+          name: tfplan-${{ matrix.environment }}
+          path: tfplan-${{ matrix.environment }}.json
+
+      - name: Comment PR with Plan
+        uses: actions/github-script@v6
+        if: github.event_name == 'pull_request'
+        with:
+          script: |
+            const fs = require('fs');
+            const plan = fs.readFileSync('tfplan-${{ matrix.environment }}.json', 'utf8');
+            const planJson = JSON.parse(plan);
+            
+            let comment = `### Terraform Plan - ${{ matrix.environment }}\n\n`;
+            comment += `**Resources to be created:** ${planJson.resource_changes?.filter(r => r.change.actions.includes('create')).length || 0}\n`;
+            comment += `**Resources to be updated:** ${planJson.resource_changes?.filter(r => r.change.actions.includes('update')).length || 0}\n`;
+            comment += `**Resources to be destroyed:** ${planJson.resource_changes?.filter(r => r.change.actions.includes('delete')).length || 0}\n`;
+            
+            github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body: comment
+            });
+
+  terraform-apply:
+    name: Terraform Apply - ${{ matrix.environment }}
+    needs: [terraform-validate, tflint, tfsec, trivy, checkov, terratest]
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        environment: [dev]
+      max-parallel: 1
+    environment:
+      name: ${{ matrix.environment }}
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v2
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: Configure Azure Credentials
+        uses: azure/login@v1
+        with:
+          creds: ${{ secrets.AZURE_CREDENTIALS }}
+
+      - name: Terraform Init
+        run: terraform init -upgrade
+
+      - name: Terraform Apply
+        run: terraform apply -var-file="environments/${{ matrix.environment }}/terraform.tfvars" -auto-approve
+
+      - name: Capture Terraform Outputs
+        run: terraform output -json > outputs-${{ matrix.environment }}.json
+
+      - name: Upload Outputs
+        uses: actions/upload-artifact@v3
+        with:
+          name: terraform-outputs-${{ matrix.environment }}
+          path: outputs-${{ matrix.environment }}.json
+
+  security-report:
+    name: Generate Security Report
+    needs: [tflint, tfsec, trivy, checkov]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download All Scan Results
+        uses: actions/download-artifact@v3
+
+      - name: Merge Security Reports
+        run: |
+          echo "# Security Scan Report" > security-report.md
+          echo "" >> security-report.md
+          echo "**Generated:** $(date)" >> security-report.md
+          echo "" >> security-report.md
+          
+          if [ -f "tfsec-results/tfsec-results.json" ]; then
+            echo "## TFSec Results" >> security-report.md
+            cat tfsec-results/tfsec-results.json | jq '.results | length' | xargs echo "Issues found:" >> security-report.md
+          fi
+          
+          if [ -f "checkov-results/checkov-results.json" ]; then
+            echo "## Checkov Results" >> security-report.md
+            cat checkov-results/checkov-results.json | jq '.summary' >> security-report.md
+          fi
+
+      - name: Upload Security Report
+        uses: actions/upload-artifact@v3
+        with:
+          name: security-report
+          path: security-report.md
+
+  notification:
+    name: Send Notifications
+    needs: [terraform-validate, tflint, tfsec, trivy, checkov, terratest]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Determine Job Status
+        run: |
+          if [ "${{ needs.terraform-validate.result }}" = "failure" ] || \
+             [ "${{ needs.tflint.result }}" = "failure" ] || \
+             [ "${{ needs.tfsec.result }}" = "failure" ] || \
+             [ "${{ needs.trivy.result }}" = "failure" ] || \
+             [ "${{ needs.checkov.result }}" = "failure" ] || \
+             [ "${{ needs.terratest.result }}" = "failure" ]; then
+            echo "PIPELINE_STATUS=failed" >> $GITHUB_ENV
+          else
+            echo "PIPELINE_STATUS=passed" >> $GITHUB_ENV
+          fi
+
+      - name: Slack Notification
+        uses: slackapi/slack-github-action@v1.24.0
+        if: always()
+        with:
+          webhook-url: ${{ secrets.SLACK_WEBHOOK }}
+          payload: |
+            {
+              "text": "Terraform Pipeline ${{ env.PIPELINE_STATUS }}",
+              "blocks": [
+                {
+                  "type": "header",
+                  "text": {
+                    "type": "plain_text",
+                    "text": "Terraform Pipeline Status: ${{ env.PIPELINE_STATUS }}"
+                  }
+                },
+                {
+                  "type": "section",
+                  "fields": [
+                    {
+                      "type": "mrkdwn",
+                      "text": "*Repository:*\n${{ github.repository }}"
+                    },
+                    {
+                      "type": "mrkdwn",
+                      "text": "*Branch:*\n${{ github.ref_name }}"
+                    }
+                  ]
+                },
+                {
+                  "type": "actions",
+                  "elements": [
+                    {
+                      "type": "button",
+                      "text": {
+                        "type": "plain_text",
+                        "text": "View Workflow"
+                      },
+                      "url": "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+                    }
+                  ]
+                }
+              ]
+            }
